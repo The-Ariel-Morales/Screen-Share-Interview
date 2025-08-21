@@ -1,0 +1,102 @@
+name: Node.js Build and Package
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  schedule:
+    - cron: "0 21 * * 0"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  Job-A:
+    name: Job A
+    runs-on: ubuntu-latest
+    outputs:
+      package_json_exists: ${{ steps.check_files.outputs.package_json_exists }}
+
+    steps:
+      - name: Step 1
+        uses: actions/checkout@v4
+
+      - name: Step 2
+        id: check_files
+        run: |
+          if [ -f "package.json" ]; then
+            echo "package_json_exists=true" >> $GITHUB_OUTPUT
+            echo "✅ package.json found. Proceeding to build." >> $GITHUB_STEP_SUMMARY
+          else
+            echo "package_json_exists=false" >> $GITHUB_OUTPUT
+            echo "❌ package.json not found. Skipping build." >> $GITHUB_STEP_SUMMARY
+          fi
+
+  Job-B:
+    name: Job B
+    needs: Job-A
+    if: needs.Job-A.outputs.package_json_exists == 'true'
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node-version: [18.x, 20.x]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Step 1
+        uses: actions/checkout@v4
+
+      - name: Step 2
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: "npm"
+
+      - name: Step 3
+        run: npm ci
+
+      - name: Step 4
+        run: npm run build --if-present
+
+      - name: Step 5
+        run: npm test
+
+      - name: Step 6
+        if: runner.os == 'Linux'
+        run: tar -czf package.tar.gz .
+
+      - name: Step 7
+        if: runner.os == 'Windows'
+        run: Compress-Archive -Path ./* -DestinationPath package.zip -Force
+
+      - name: Step 8
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ runner.os }}-${{ matrix.node-version }}
+          path: |
+            package.tar.gz
+            package.zip
+          if-no-files-found: error
+
+      - name: Step 9
+        run: echo "📦 Successfully built and packaged for Node.js ${{ matrix.node-version }} on ${{ matrix.os }}." >> $GITHUB_STEP_SUMMARY
+
+  Job-C:
+    name: Job C
+    needs: Job-A
+    if: needs.Job-A.outputs.package_json_exists == 'false'
+    runs-on: AnsibleHost
+
+    steps:
+      - name: Step 1
+        uses: ./.github/actions/teams-notification
+        with:
+          teams-webhook-url: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          summary-title: "🔴 Build Skipped: `package.json` Not Found"
+          failure-reason: "The `package.json` file was not found in the repository root. The build and package process was skipped."

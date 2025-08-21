@@ -1,0 +1,117 @@
+name: Docker Build and Push to ECR
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+  repository_dispatch:
+    types: [custom_event]
+
+env:
+  ECR_REPOSITORY: my-awesome-app
+  AWS_REGION: us-east-1
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  Job-A:
+    name: Job A
+    runs-on: ubuntu-latest
+    outputs:
+      dockerfile_exists: ${{ steps.check_dockerfile.outputs.exists }}
+      image_version: ${{ steps.get_version.outputs.version }}
+
+    steps:
+      - name: Step 1
+        uses: actions/checkout@v4
+
+      - name: Step 2
+        id: check_dockerfile
+        run: |
+          if [ -f "Dockerfile" ]; then
+            echo "exists=true" >> $GITHUB_OUTPUT
+            echo "✅ Dockerfile found." >> $GITHUB_STEP_SUMMARY
+          else
+            echo "exists=false" >> $GITHUB_OUTPUT
+            echo "❌ Dockerfile not found. Build will be skipped." >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Step 3
+        if: steps.check_dockerfile.outputs.exists == 'true'
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: warning
+
+      - name: Step 4
+        id: get_version
+        run: |
+          if [ -f "package.json" ]; then
+            VERSION=$(jq -r .version package.json)
+            echo "✅ Version found in package.json: $VERSION" >> $GITHUB_STEP_SUMMARY
+          else
+            VERSION=$(git rev-parse --short HEAD)
+            echo "ℹ️ package.json not found. Using Git SHA as version: $VERSION" >> $GITHUB_STEP_SUMMARY
+          fi
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+  Job-B:
+    name: Job B
+    needs: Job-A
+    if: needs.Job-A.outputs.dockerfile_exists == 'true'
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Step 1
+        uses: actions/checkout@v4
+
+      - name: Step 2
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubAction-ECR-Push
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Step 3
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Step 4
+        id: build-image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ needs.Job-A.outputs.image_version }}
+            ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
+          cache-from: type=gha,scope=${{ github.workflow }}
+          cache-to: type=gha,scope=${{ github.workflow }},mode=max
+
+      - name: Step 5
+        run: |
+          echo "## 🚀 Image pushed to ECR" >> $GITHUB_STEP_SUMMARY
+          echo "Image successfully built and pushed with the following tags:" >> $GITHUB_STEP_SUMMARY
+          echo "- `${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ needs.Job-A.outputs.image_version }}`" >> $GITHUB_STEP_SUMMARY
+          echo "- `${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest`" >> $GITHUB_STEP_SUMMARY
+
+  Job-C:
+    name: Job C
+    needs: Job-A
+    if: needs.Job-A.outputs.dockerfile_exists == 'false'
+    runs-on: [self-hosted, ansibleHost]
+
+    steps:
+      - name: Step 1
+        uses: ./.github/actions/teams-notification
+        with:
+          teams-webhook-url: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          summary-title: "🔴 Build Skipped: `Dockerfile` Not Found"
+          failure-reason: "The `Dockerfile` was not found in the repository root. The build and push process was skipped."

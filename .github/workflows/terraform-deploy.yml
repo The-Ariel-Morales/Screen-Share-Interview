@@ -1,0 +1,175 @@
+name: Terraform Production Deployment
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "Terraform/Prod/**"
+      - ".github/workflows/terraform-deploy.yml"
+
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "Terraform/Prod/**"
+      - ".github/workflows/terraform-deploy.yml"
+
+  workflow_dispatch:
+
+env:
+  TF_WORKING_DIR: "Terraform/Prod"
+  AWS_REGION: "us-east-1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  Job-A:
+    name: "Job A"
+    runs-on: ubuntu-latest
+    outputs:
+      tf_files_exist: ${{ steps.check_files.outputs.exists }}
+
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: "Step 1"
+        uses: actions/checkout@v4
+
+      - name: "Step 2"
+        id: check_files
+        run: |
+          if [ -d "${{ env.TF_WORKING_DIR }}" ] && [ -n "$(find ${{ env.TF_WORKING_DIR }} -maxdepth 1 -name '*.tf' -print -quit)" ]; then
+            echo "exists=true" >> $GITHUB_OUTPUT
+            echo "✅ Terraform files found in ${{ env.TF_WORKING_DIR }}." >> $GITHUB_STEP_SUMMARY
+          else
+            echo "exists=false" >> $GITHUB_OUTPUT
+            echo "❌ No Terraform files (.tf) found in ${{ env.TF_WORKING_DIR }}. Halting execution." >> $GITHUB_STEP_SUMMARY
+            exit 1
+          fi
+        shell: bash
+
+      - name: "Step 3"
+        uses: hashicorp/setup-terraform@v3
+
+      - name: "Step 4"
+        id: fmt
+        run: terraform fmt -check -recursive
+
+      - name: "Step 5"
+        id: init
+        run: terraform init -backend=false
+
+      - name: "Step 6"
+        id: validate
+        run: terraform validate
+
+  Job-B:
+    name: "Job B"
+    needs: Job-A
+    if: needs.Job-A.outputs.tf_files_exist == 'true'
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: "Step 1"
+        uses: actions/checkout@v4
+
+      - name: "Step 2"
+        uses: hashicorp/setup-terraform@v3
+
+      - name: "Step 3"
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubAction-Terraform-Plan
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: "Step 4"
+        id: init
+        run: terraform init
+
+      - name: "Step 5"
+        id: plan
+        run: terraform plan -out=tfplan -input=false
+
+      - name: "Step 6"
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan
+          path: ${{ env.TF_WORKING_DIR }}/tfplan
+
+      - name: "Step 7"
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { GITHUB_REPOSITORY, GITHUB_RUN_ID } = process.env;
+            const planOutput = `
+            ### Terraform Plan Summary
+            **Triggered by:** \`${{ github.actor }}\`
+            **Workflow Run:** [Link](https://github.com/${ GITHUB_REPOSITORY }/actions/runs/${ GITHUB_RUN_ID })
+
+            A new Terraform plan has been generated. Please review the output before merging.
+            The plan has been saved as an artifact and will be applied automatically upon merge to main after approval.
+            `;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: planOutput
+            });
+
+  Job-C:
+    name: "Job C"
+    needs: Job-B
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+
+    environment:
+      name: production
+      url: "https://my-app-url.com"
+
+    permissions:
+      id-token: write
+      contents: read
+
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: "Step 1"
+        uses: actions/checkout@v4
+
+      - name: "Step 2"
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan
+          path: ${{ env.TF_WORKING_DIR }}
+
+      - name: "Step 3"
+        uses: hashicorp/setup-terraform@v3
+
+      - name: "Step 4"
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubAction-Terraform-Apply
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: "Step 5"
+        id: init
+        run: terraform init
+
+      - name: "Step 6"
+        id: apply
+        run: terraform apply
