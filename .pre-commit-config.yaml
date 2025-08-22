@@ -1,3 +1,4 @@
+exclude: "^node_modules/|app/node_modules/"
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
